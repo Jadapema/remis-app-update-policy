@@ -11,6 +11,7 @@ jobs:
   disable:
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: read
       pages: write
       id-token: write
@@ -18,6 +19,12 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # Pause the sync first, or its next run would publish the release again.
+      - name: Pause automatic sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/${{ github.repository }}/actions/workflows/sync-policy.yml/disable"
+
       - name: Create empty policy
         run: |
           mkdir -p public

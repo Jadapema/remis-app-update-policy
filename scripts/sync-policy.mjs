@@ -14,6 +14,11 @@ const outputPath = path.resolve(
 const policyUrl =
   process.env.POLICY_URL ??
   'https://jadapema.github.io/remis-app-update-policy/mobile-update.json'
+const releaseNotesPath = 'update-policy/release-notes.json'
+// How many recent staging runs to inspect. Each release produces two runs: the
+// merge that deploys and the `chore(release): X.Y.Z [skip deploy]` commit,
+// whose run is skipped. Looking further back also survives a failed deploy.
+const recentRuns = 20
 
 const writeOutput = (name, value) => {
   if (process.env.GITHUB_OUTPUT) {
@@ -29,6 +34,8 @@ if (!manualVersion && !token) {
   process.exit(0)
 }
 
+class NotFoundError extends Error {}
+
 const request = async (endpoint) => {
   if (!token) {
     throw new Error('REMIS_REPO_TOKEN is required for automatic synchronization')
@@ -42,6 +49,9 @@ const request = async (endpoint) => {
     }
   })
 
+  if (response.status === 404) {
+    throw new NotFoundError(`GitHub API request failed: 404 ${endpoint}`)
+  }
   if (!response.ok) {
     throw new Error(`GitHub API request failed: ${response.status} ${endpoint}`)
   }
@@ -49,23 +59,13 @@ const request = async (endpoint) => {
   return response.json()
 }
 
-const findAutomaticRelease = async () => {
-  const run = runIdOverride
-    ? await request(`/repos/${repository}/actions/runs/${runIdOverride}`)
-    : (
-        await request(
-          `/repos/${repository}/actions/workflows/staging.yml/runs?branch=staging&per_page=1`
-        )
-      ).workflow_runs?.[0]
+const releaseCommitPattern =
+  /^chore\(release\):\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\s+\[/
 
-  if (!run || run.status !== 'completed' || run.conclusion !== 'success') {
-    throw new Error('The latest staging workflow has not completed successfully')
-  }
-
-  const jobsResponse = await request(
+const deployedBothPlatforms = async (run) => {
+  const { jobs = [] } = await request(
     `/repos/${repository}/actions/runs/${run.id}/jobs?per_page=100`
   )
-  const jobs = jobsResponse.jobs ?? []
   const succeeded = (platform) =>
     jobs.some(
       (job) =>
@@ -74,38 +74,53 @@ const findAutomaticRelease = async () => {
         job.name.toLowerCase().includes(platform)
     )
 
-  if (!succeeded('android') || !succeeded('ios')) {
-    throw new Error('The latest staging workflow did not deploy both platforms')
+  return succeeded('android') && succeeded('ios')
+}
+
+// Semantic Release pushes `chore(release): X.Y.Z [skip deploy]` to staging
+// while the deploying run is still going.
+const findReleaseVersion = async (run) => {
+  const since = new Date(Date.parse(run.created_at) - 60_000).toISOString()
+  const until = new Date(Date.parse(run.updated_at) + 60_000).toISOString()
+  const commits = await request(
+    `/repos/${repository}/commits?sha=staging&since=${since}&until=${until}&per_page=100`
+  )
+
+  for (const commit of commits) {
+    const version = commit.commit?.message?.match(releaseCommitPattern)?.[1]
+    if (version) return version
   }
 
-  const tags = await request(`/repos/${repository}/tags?per_page=100`)
-  const startedAt = Date.parse(run.created_at) - 60_000
-  const completedAt = Date.parse(run.updated_at) + 60_000
+  return null
+}
 
-  for (const tag of tags) {
-    const commit = await request(
-      `/repos/${repository}/commits/${encodeURIComponent(tag.name)}`
-    )
-    const committedAt = Date.parse(commit.commit?.committer?.date ?? '')
-    const message = commit.commit?.message ?? ''
-    const version = message.match(
-      /^chore\(release\):\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\s+\[/
-    )?.[1]
+const findAutomaticRelease = async () => {
+  const runs = runIdOverride
+    ? [await request(`/repos/${repository}/actions/runs/${runIdOverride}`)]
+    : (
+        await request(
+          `/repos/${repository}/actions/workflows/staging.yml/runs?branch=staging&status=completed&per_page=${recentRuns}`
+        )
+      ).workflow_runs ?? []
 
-    if (
-      version &&
-      committedAt >= startedAt &&
-      committedAt <= completedAt
-    ) {
-      return {
-        releaseVersion: version,
-        verifiedAt: new Date(run.updated_at),
-        runId: run.id
-      }
+  for (const run of runs) {
+    if (run.status !== 'completed' || run.conclusion !== 'success') continue
+    if (!(await deployedBothPlatforms(run))) continue
+
+    const releaseVersion = await findReleaseVersion(run)
+
+    if (!releaseVersion) {
+      throw new Error(`No Semantic Release commit was created during staging run ${run.id}`)
+    }
+
+    return {
+      releaseVersion,
+      verifiedAt: new Date(run.updated_at),
+      runId: run.id
     }
   }
 
-  throw new Error('No Semantic Release tag was created during the staging run')
+  return null
 }
 
 const parseReleaseVersion = (releaseVersion) => {
@@ -143,8 +158,109 @@ const parseReleaseVersion = (releaseVersion) => {
   }
 }
 
+const compareSemver = (left, right) => {
+  const a = left.split('.').map(Number)
+  const b = right.split('.').map(Number)
+
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index] !== b[index]) return a[index] - b[index]
+  }
+
+  return 0
+}
+
+const findPreviousReleaseTag = async (releaseVersion) => {
+  const current = releaseVersion.split('-')[0]
+  const tags = await request(`/repos/${repository}/tags?per_page=100`)
+
+  return tags
+    .map((tag) => tag.name.match(/^v(\d+\.\d+\.\d+)$/)?.[1])
+    .filter((version) => version && compareSemver(version, current) < 0)
+    .sort(compareSemver)
+    .map((version) => `v${version}`)
+    .pop() ?? null
+}
+
+const readNotesAt = async (ref) => {
+  try {
+    const file = await request(
+      `/repos/${repository}/contents/${releaseNotesPath}?ref=${encodeURIComponent(ref)}`
+    )
+
+    return Buffer.from(file.content ?? '', 'base64').toString('utf8')
+  } catch (error) {
+    if (error instanceof NotFoundError) return null
+    throw error
+  }
+}
+
+// Same limits as the app: up to five unique notes per language, 240 characters
+// each. The app drops anything else, so drop it here too.
+const sanitizeNotes = (raw) => {
+  let parsed
+
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    console.log(`Ignoring ${releaseNotesPath}: invalid JSON`)
+    return null
+  }
+
+  const notes = {}
+
+  for (const locale of ['es', 'en']) {
+    const items = Array.isArray(parsed?.[locale]) ? parsed[locale] : []
+    const clean = [
+      ...new Set(
+        items
+          .filter((item) => typeof item === 'string')
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0 && item.length <= 240)
+      )
+    ].slice(0, 5)
+
+    if (clean.length) notes[locale] = clean
+  }
+
+  return Object.keys(notes).length ? notes : null
+}
+
+// Notes are taken from the release tag, and only when the file changed since
+// the previous release, so a release that forgot to update them shows no list
+// instead of repeating the previous release's changes.
+const findReleaseNotes = async (releaseVersion) => {
+  const tag = `v${releaseVersion}`
+  const current = await readNotesAt(tag)
+
+  if (current === null) {
+    console.log(`No ${releaseNotesPath} at ${tag}`)
+    return null
+  }
+
+  const previousTag = await findPreviousReleaseTag(releaseVersion)
+  const previous = previousTag ? await readNotesAt(previousTag) : null
+
+  if (previous !== null && previous.trim() === current.trim()) {
+    console.log(`${releaseNotesPath} did not change since ${previousTag}; publishing without notes`)
+    return null
+  }
+
+  return sanitizeNotes(current)
+}
+
 const addHours = (date, hours) =>
   new Date(date.getTime() + hours * 60 * 60 * 1000).toISOString()
+
+const readPublishedPolicy = async () => {
+  try {
+    const response = await fetch(`${policyUrl}?requestedAt=${Date.now()}`)
+
+    return response.ok ? await response.json() : null
+  } catch {
+    // A missing initial site should trigger the first deployment.
+    return null
+  }
+}
 
 const manualRelease = manualVersion
   ? {
@@ -153,33 +269,40 @@ const manualRelease = manualVersion
       runId: 'manual'
     }
   : null
-let release = manualRelease
+const release = manualRelease ?? (await findAutomaticRelease())
 
 if (!release) {
-  try {
-    release = await findAutomaticRelease()
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    const shouldWait = [
-      'The latest staging workflow has not completed successfully',
-      'The latest staging workflow did not deploy both platforms',
-      'No Semantic Release tag was created during the staging run',
-      'GitHub API request failed: 404 /repos/remisapp/remis-app/actions/workflows/staging.yml/runs?branch=staging&per_page=1'
-    ].includes(message)
-
-    if (!shouldWait) throw error
-
-    writeOutput('changed', 'false')
-    writeOutput('release-version', 'waiting-for-successful-deploy')
-    writeOutput('run-id', 'none')
-    console.log(`Automatic synchronization skipped: ${message}`)
-    process.exit(0)
-  }
+  writeOutput('changed', 'false')
+  writeOutput('release-version', 'waiting-for-successful-deploy')
+  writeOutput('run-id', 'none')
+  console.log(
+    `Automatic synchronization skipped: none of the last ${recentRuns} staging runs deployed both platforms`
+  )
+  process.exit(0)
 }
 
 const { marketingVersion, buildNumber } = parseReleaseVersion(
   release.releaseVersion
 )
+const releaseNotes = manualRelease
+  ? null
+  : await findReleaseNotes(release.releaseVersion)
+const published = await readPublishedPolicy()
+const publishedRule = published?.policies?.[0]
+const iosId = `ios-staging-${release.releaseVersion}`
+
+// The grace period and expiry count from the first publication, not from the
+// deploy, so a publisher that was paused does not make a policy mandatory the
+// moment it resumes. Later runs keep those dates stable.
+const publishedAt =
+  publishedRule?.id === iosId && publishedRule.publishedAt
+    ? new Date(publishedRule.publishedAt)
+    : new Date()
+const verifiedAt =
+  release.verifiedAt.getTime() < publishedAt.getTime()
+    ? release.verifiedAt
+    : publishedAt
+
 const common = {
   enabled: activate || !manualRelease,
   environment: 'staging',
@@ -187,15 +310,18 @@ const common = {
   minimumVersion: marketingVersion,
   minimumBuildNumber: buildNumber,
   releaseAvailable: activate || !manualRelease,
-  verifiedAt: release.verifiedAt.toISOString(),
-  expiresAt: addHours(release.verifiedAt, 24 * 30),
-  mandatoryAfter: addHours(release.verifiedAt, 24),
-  reminderAfterHours: 24
+  verifiedAt: verifiedAt.toISOString(),
+  publishedAt: publishedAt.toISOString(),
+  expiresAt: addHours(publishedAt, 24 * 30),
+  mandatoryAfter: addHours(publishedAt, 24),
+  reminderAfterHours: 24,
+  presentation: 'full_screen',
+  ...(releaseNotes && { releaseNotes })
 }
 const policy = {
   policies: [
     {
-      id: `ios-staging-${release.releaseVersion}`,
+      id: iosId,
       platform: 'ios',
       channel: 'testflight',
       storeUrl: 'itms-beta://',
@@ -212,21 +338,14 @@ const policy = {
   ]
 }
 
-let currentPolicyId = null
-
-try {
-  const response = await fetch(`${policyUrl}?requestedAt=${Date.now()}`)
-  const current = response.ok ? await response.json() : null
-  currentPolicyId = current?.policies?.[0]?.id ?? null
-} catch {
-  // A missing initial site should trigger the first deployment.
-}
-
-const nextPolicyId = policy.policies[0].id
-const changed = manualRelease !== null || currentPolicyId !== nextPolicyId
+const serialized = `${JSON.stringify(policy, null, 2)}\n`
+const changed =
+  manualRelease !== null ||
+  published === null ||
+  `${JSON.stringify(published, null, 2)}\n` !== serialized
 
 fs.mkdirSync(path.dirname(outputPath), { recursive: true })
-fs.writeFileSync(outputPath, `${JSON.stringify(policy, null, 2)}\n`)
+fs.writeFileSync(outputPath, serialized)
 fs.writeFileSync(path.join(path.dirname(outputPath), '.nojekyll'), '')
 
 writeOutput('changed', String(changed))
@@ -234,5 +353,6 @@ writeOutput('release-version', release.releaseVersion)
 writeOutput('run-id', release.runId)
 
 console.log(
-  `${changed ? 'Prepared' : 'Already published'} ${nextPolicyId} (${buildNumber})`
+  `${changed ? 'Prepared' : 'Already published'} ${iosId} (${buildNumber}), ` +
+    `notes: ${releaseNotes ? Object.keys(releaseNotes).join('+') : 'none'}`
 )

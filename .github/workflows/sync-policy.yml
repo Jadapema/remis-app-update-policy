@@ -2,7 +2,7 @@ name: Sync Remis update policy
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
     inputs:
       release_version:
@@ -24,6 +24,7 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: read
       pages: write
       id-token: write
@@ -31,6 +32,14 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # GitHub pauses scheduled workflows after 60 days without commits in the
+      # repository. Enabling the workflow from its own run resets that timer.
+      - name: Keep the schedule active
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/${{ github.repository }}/actions/workflows/sync-policy.yml/enable"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
