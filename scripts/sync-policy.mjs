@@ -95,13 +95,27 @@ const findReleaseVersion = async (run) => {
 }
 
 const findAutomaticRelease = async () => {
-  const runs = runIdOverride
-    ? [await request(`/repos/${repository}/actions/runs/${runIdOverride}`)]
-    : (
-        await request(
-          `/repos/${repository}/actions/workflows/staging.yml/runs?branch=staging&status=completed&per_page=${recentRuns}`
-        )
-      ).workflow_runs ?? []
+  let runs
+
+  try {
+    runs = runIdOverride
+      ? [await request(`/repos/${repository}/actions/runs/${runIdOverride}`)]
+      : (
+          await request(
+            `/repos/${repository}/actions/workflows/staging.yml/runs?branch=staging&status=completed&per_page=${recentRuns}`
+          )
+        ).workflow_runs ?? []
+  } catch (error) {
+    // GitHub answers 404 when the token cannot see the private repository
+    // (expired, or not yet approved by the organization). Keep the published
+    // policy and say so once per run instead of failing every ten minutes.
+    if (!(error instanceof NotFoundError)) throw error
+    console.log(
+      `::warning::REMIS_REPO_TOKEN cannot read ${repository} Actions. ` +
+        'Renew it or approve it in the organization; the published policy is unchanged.'
+    )
+    return null
+  }
 
   for (const run of runs) {
     if (run.status !== 'completed' || run.conclusion !== 'success') continue
