@@ -10,6 +10,11 @@ on:
         required: false
         default: ""
         type: string
+      release_notes:
+        description: "Optional contents of update-policy/release-notes.json"
+        required: false
+        default: ""
+        type: string
       activate:
         description: "Activate the manually supplied policy"
         required: true
@@ -51,6 +56,7 @@ jobs:
         env:
           REMIS_REPO_TOKEN: ${{ secrets.REMIS_REPO_TOKEN }}
           RELEASE_VERSION: ${{ github.event.inputs.release_version }}
+          RELEASE_NOTES: ${{ github.event.inputs.release_notes }}
           ACTIVATE_POLICY: ${{ github.event.inputs.activate }}
         run: node scripts/sync-policy.mjs
 

@@ -298,8 +298,10 @@ if (!release) {
 const { marketingVersion, buildNumber } = parseReleaseVersion(
   release.releaseVersion
 )
+// A manual run takes the notes as JSON text in RELEASE_NOTES, the contents of
+// update-policy/release-notes.json in the app repository.
 const releaseNotes = manualRelease
-  ? null
+  ? (process.env.RELEASE_NOTES?.trim() ? sanitizeNotes(process.env.RELEASE_NOTES) : null)
   : await findReleaseNotes(release.releaseVersion)
 const published = await readPublishedPolicy()
 const publishedRule = published?.policies?.[0]
