@@ -1,0 +1,109 @@
+name: Publish production policy
+
+# Run by hand once a release is live in the stores. Production builds from 2.32.0
+# read public/mobile-update-production.json; staging keeps mobile-update.json.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Version live in the stores (X.Y.Z)"
+        required: true
+        type: string
+      mode:
+        description: "optional = can be skipped for good; recommended = asks again every 24 h; mandatory = blocks the app after the days below"
+        required: true
+        default: recommended
+        type: choice
+        options:
+          - optional
+          - recommended
+          - mandatory
+      mandatory_after_days:
+        description: "Mandatory only: days it stays recommended before blocking"
+        required: true
+        default: "3"
+        type: string
+      platforms:
+        description: "Which rules to publish; the other platform keeps its current rule"
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - ios
+          - android
+      android_live:
+        description: "I checked that this version is live in Google Play production"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: update-policy-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Generate production policy
+        env:
+          REMIS_REPO_TOKEN: ${{ secrets.REMIS_REPO_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          POLICY_MODE: ${{ inputs.mode }}
+          MANDATORY_AFTER_DAYS: ${{ inputs.mandatory_after_days }}
+          POLICY_PLATFORMS: ${{ inputs.platforms }}
+          ANDROID_LIVE: ${{ inputs.android_live }}
+        run: node scripts/publish-production-policy.mjs
+
+      # The staging sync deploys from a checkout, so the production file must be
+      # committed or the next staging deploy would publish the old one.
+      - name: Commit production policy
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/mobile-update-production.json
+          git diff --cached --quiet || git commit -m "chore: publish production policy $RELEASE_VERSION"
+          git push
+
+      # Pages replaces the whole site: keep the staging policy that is live now,
+      # which the staging sync generates without committing.
+      - name: Keep the live staging policy
+        run: |
+          curl -fsS "https://jadapema.github.io/remis-app-update-policy/mobile-update.json?requestedAt=$(date +%s)" \
+            -o public/mobile-update.json
+          node -e "JSON.parse(require('fs').readFileSync('public/mobile-update.json','utf8'))"
+          touch public/.nojekyll
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Summary
+        run: |
+          {
+            echo "## Production update policy"
+            echo "- Release: \`${{ inputs.release_version }}\` (${{ inputs.mode }}, ${{ inputs.platforms }})"
+            echo "- URL: https://jadapema.github.io/remis-app-update-policy/mobile-update-production.json"
+          } >> "$GITHUB_STEP_SUMMARY"
