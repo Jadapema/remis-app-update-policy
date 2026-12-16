@@ -1,12 +1,16 @@
 # Remis app update policy
 
-Temporary public hosting for the Remis staging mobile update policy.
+Temporary public hosting for the Remis mobile update policies.
 
-Policy URL:
+Policy URLs:
 
 ```text
-https://jadapema.github.io/remis-app-update-policy/mobile-update.json
+https://jadapema.github.io/remis-app-update-policy/mobile-update.json             (staging)
+https://jadapema.github.io/remis-app-update-policy/mobile-update-production.json  (production)
 ```
+
+Production builds read their file from 2.32.0 on; 2.31.5 and earlier were built
+without a policy address.
 
 ## Automatic updates
 
@@ -44,8 +48,29 @@ To preview the policy locally without publishing:
 REMIS_REPO_TOKEN="$(gh auth token)" POLICY_OUTPUT=/tmp/mobile-update.json node scripts/sync-policy.mjs
 ```
 
+## Production policy
+
+Nothing publishes production automatically: a store approval cannot be read
+from a deploy run. Once a release is live in both stores, run
+`Publish production policy` from the Actions tab:
+
+- `release_version`: the version people can download, for example `2.32.0`.
+- `mode`: `optional` (can be skipped for good), `recommended` (asks again every
+  24 hours, the default) or `mandatory` (recommended for `mandatory_after_days`
+  days, then it blocks the app until it is updated).
+- `platforms`: `both`, `ios` or `android`. The other platform keeps its rule.
+- `android_live`: tick it after checking the version is live in Google Play
+  production. There is no public way to read the Play version.
+
+The run fails without publishing when the App Store for Nicaragua does not serve
+that version yet. It takes the release notes from the release tag, only when
+`update-policy/release-notes.json` changed since the previous release. The rule
+expires after 60 days. The file is committed to `main`, so later staging
+deploys keep it.
+
 ## Emergency rollback
 
-Run `Disable update policy` from the Actions tab. It pauses the sync and
-publishes an empty policy list. Enable `Sync Remis update policy` again to
-resume automatic updates.
+Run `Disable update policy` from the Actions tab and choose `staging`,
+`production` or `both`. Staging pauses the sync and publishes an empty list;
+production commits an empty list. Enable `Sync Remis update policy` again to
+resume automatic staging updates.

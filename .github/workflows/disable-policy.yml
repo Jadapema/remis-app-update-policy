@@ -2,6 +2,16 @@ name: Disable update policy
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "Which policy to empty"
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - staging
+          - production
 
 concurrency:
   group: update-policy-pages
@@ -12,24 +22,46 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
-      contents: read
+      contents: write
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - uses: actions/checkout@v4
+
       # Pause the sync first, or its next run would publish the release again.
       - name: Pause automatic sync
+        if: inputs.scope != 'production'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api --method PUT "repos/${{ github.repository }}/actions/workflows/sync-policy.yml/disable"
 
-      - name: Create empty policy
+      - name: Empty staging policy
+        if: inputs.scope != 'production'
         run: |
-          mkdir -p public
           printf '{\n  "policies": []\n}\n' > public/mobile-update.json
-          touch public/.nojekyll
+
+      # Pages replaces the whole site: keep the staging policy that is live now.
+      - name: Keep the live staging policy
+        if: inputs.scope == 'production'
+        run: |
+          curl -fsS "https://jadapema.github.io/remis-app-update-policy/mobile-update.json?requestedAt=$(date +%s)" \
+            -o public/mobile-update.json
+
+      # Committed, so a later staging deploy does not bring the rule back.
+      - name: Empty production policy
+        if: inputs.scope != 'staging'
+        run: |
+          printf '{\n  "policies": []\n}\n' > public/mobile-update-production.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/mobile-update-production.json
+          git diff --cached --quiet || git commit -m "chore: disable production policy"
+          git push
+
+      - run: touch public/.nojekyll
 
       - uses: actions/configure-pages@v5
 
